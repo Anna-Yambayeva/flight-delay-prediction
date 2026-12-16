@@ -21,6 +21,8 @@ __pycache__/
 .aws/
 *.csv
 *.json
+*.parquet
 !tests/fixtures/**
+.ipynb_checkpoints/
 .pytest_tmp/
 .pytest_cache/

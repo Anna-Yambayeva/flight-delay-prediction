@@ -110,3 +110,42 @@ not the rejected file). A later archive revision may produce different weather b
 | airports.csv | `23c4cea98c318225bd923b2068ead8af089845071f79fd9ea0037ba6a61cd4e2` |
 | airlines.csv | `ec54f453260c2a46fc76d497ab0eb0a4c13724b566fba8a7ce3bb8ad712acca3` |
 | weather.csv | `6aaa1e58e47c2d150c5ced68353b958b55771ccc0afd4c0792b0522594566579` |
+
+## Stage 2 processed data and quality policies
+
+Run `python -m src.processing` from the repository root. The processor reads SQLite
+without changing it, writes date-aligned featured Parquet parts to
+`processed/stage2/cleaned/`, and separately saves unresolved identifiers in
+`processed/stage2/unresolved_airports/`. Small quality, audit and EDA tables and a
+SHA-256 manifest are stored alongside them. All generated files are ignored by Git.
+The executed `report.ipynb` displays those calculated tables and full-cohort plots.
+
+Fresh attempts to retrieve these official BTS resources failed with connection resets:
+
+- [Master Coordinate download page](https://www.transtats.bts.gov/DL_SelectFields.aspx?gnoyr_VQ=FLL).
+- [Airport ID lookup download](https://www.transtats.bts.gov/Download_Lookup.asp?Y11x72=L_AIRPORT_ID).
+
+The [official Master Coordinate field definitions](https://www.transtats.bts.gov/Fields.asp?gnoyr_VQ=FLL)
+explain that airport attributes/codes can vary over time. A future crosswalk must
+validate the effective dates covering October 2015, unique ID/code associations and
+compatibility with the supplied IATA metadata; joining contemporary names alone is
+insufficient. No unverified mapping or guessed city/coordinate match is used here.
+
+Both original airport fields are retained. `airport_identifier_unresolved` marks
+airport pairs lacking verified supplied IATA identifiers. Their `route` feature is
+missing. They remain in the overall eligible cohort but do not enter identified
+route rankings or the future prediction-feature selector. October exclusion from
+route analysis is shown explicitly in the monthly route-coverage table.
+
+Cancelled, diverted and unknown-target records remain in SQLite. Their exclusion
+from the analytical cohort is counted sequentially in the cleaning audit. Unknown
+weather/distance stay missing with indicators. Weather measurement sanity failures
+are masked without dropping flights. Negative and extreme actual delays remain.
+Exact duplicate checks compare all persisted flight fields except generated IDs;
+conflicting substantive keys are flagged and retained.
+
+The retrospective weather window remains the verified Stage 1 policy (latest prior
+report, age <=60 minutes). It is not a forecast-time guarantee. The future model
+cutoff is 30 minutes before scheduled departure; historical weather is excluded
+from the prediction allowlist until real-time publication latency can be justified.
+No statistical imputation, scaling, encoding or training occurs in Stage 2.
