@@ -164,6 +164,7 @@ def test_csv_failures_preserve_database(raw_dir: Path, tmp_path: Path, kind: str
 def test_csv_permission_error_has_context(raw_dir: Path, tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
     """Simulate OS access denial portably instead of relying on platform chmod behavior."""
     def denied(*args: object, **kwargs: object) -> None:
+        """Simulate an OS denial while opening a source CSV file."""
         raise PermissionError("access denied by fixture")
 
     monkeypatch.setattr(pd, "read_csv", denied)
@@ -193,6 +194,7 @@ def test_bad_weather_merge(processor: DataProcessor, monkeypatch: pytest.MonkeyP
 def test_sql_error_chaining(processor: DataProcessor, monkeypatch: pytest.MonkeyPatch) -> None:
     """Expose a stable SQLite exception with the original Pandas failure attached."""
     def failed_query(*args: object, **kwargs: object) -> None:
+        """Simulate a Pandas-wrapped database error for exception-chaining checks."""
         raise pd.errors.DatabaseError("simulated query failure")
 
     monkeypatch.setattr(pd, "read_sql_query", failed_query)
@@ -245,6 +247,7 @@ def test_artifact_write_failure_preserves_snapshot(processor: DataProcessor, mon
     source = processor.database_path.read_bytes()
 
     def denied(*args: object, **kwargs: object) -> None:
+        """Reject a staged Parquet write to verify preservation of published artifacts."""
         raise PermissionError("simulated Parquet write denial")
 
     monkeypatch.setattr(pd.DataFrame, "to_parquet", denied)
@@ -264,6 +267,7 @@ def test_publication_failure_restores_backup(processor: DataProcessor, monkeypat
     original = Path.rename
 
     def failed_publish(path: Path, target: Path) -> Path:
+        """Fail the publication rename while allowing the previous snapshot to be restored."""
         if path.name == "snapshot":
             raise PermissionError("simulated publication failure")
         return original(path, target)
@@ -386,6 +390,7 @@ def test_first_artifact_failure_publishes_nothing(processor: DataProcessor,
                                                 monkeypatch: pytest.MonkeyPatch) -> None:
     """A failed first run leaves no misleading completion manifest or partial output."""
     def denied(*args: object, **kwargs: object) -> None:
+        """Reject the first artifact write so no partial output can be published."""
         raise PermissionError("simulated first write failure")
 
     monkeypatch.setattr(pd.DataFrame, "to_parquet", denied)
@@ -403,6 +408,7 @@ def test_failed_rollback_retains_recoverable_backup(processor: DataProcessor,
     original = Path.rename
 
     def fail_publish_and_restore(path: Path, target: Path) -> Path:
+        """Deny publication and rollback renames to exercise retained-backup recovery."""
         if path.name in {"snapshot", "previous"}:
             raise PermissionError("simulated rename denial")
         return original(path, target)

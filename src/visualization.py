@@ -240,3 +240,97 @@ def plot_delay_reasons(summary: pd.DataFrame, *, output_path: Path | None = None
            xlabel="Share of observed allocated cause minutes (%)", ylabel="Reported delay reason")
     ax.set_xlim(0, max(1, known.share.max()) * 1.65)
     return _finish(fig, output_path)
+
+
+def plot_confusion_matrices(matrices: dict[str, np.ndarray], *, output_path: Path | None = None) -> Figure:
+    """Compare standard-threshold test errors with explicit true/predicted class axes."""
+    if not matrices:
+        raise ValueError("At least one confusion matrix is required")
+    for matrix in matrices.values():
+        values = np.asarray(matrix)
+        if values.shape != (2, 2) or not np.isfinite(values).all() or (values < 0).any() or (values % 1 != 0).any() or values.sum() <= 0:
+            raise ValueError("Confusion matrices must be 2x2 nonnegative counts with a positive total")
+    fig, axes = plt.subplots(1, len(matrices), figsize=(6.5 * len(matrices), 5),
+                             squeeze=False, layout="constrained")
+    for ax, (name, matrix) in zip(axes.flat, matrices.items()):
+        annotations = np.array([[f"TN\n{matrix[0, 0]:,}", f"FP\n{matrix[0, 1]:,}"],
+                                [f"FN\n{matrix[1, 0]:,}", f"TP\n{matrix[1, 1]:,}"]])
+        sns.heatmap(matrix, annot=annotations, fmt="", cmap="Blues", cbar=False, ax=ax,
+                    xticklabels=["Not delayed", "Delayed"], yticklabels=["Not delayed", "Delayed"])
+        ax.set(title=fill(name, 30) + "\nTest flights; threshold = 0.5",
+               xlabel="Predicted class", ylabel="Actual class")
+        ax.tick_params(axis="y", rotation=0)
+    return _finish(fig, output_path)
+
+
+def plot_classification_curves(curves: dict, metrics: pd.DataFrame, prevalence: float,
+                               *, output_path: Path | None = None) -> Figure:
+    """Show ROC and precision–recall probabilities with chance/prevalence references."""
+    _numeric_table(metrics, ["roc_auc", "average_precision"])
+    _require_columns(metrics, ["model"], nonempty=True)
+    if not metrics.model.is_unique or not curves or not 0 < prevalence < 1:
+        raise ValueError("Unique model curves and a prevalence strictly inside (0,1) are required")
+    for name, curve in curves.items():
+        if name not in set(metrics.model):
+            raise ValueError("Every curve requires a corresponding metrics row")
+        for x, y in [("fpr", "tpr"), ("recall", "precision")]:
+            a, b = np.asarray(curve[x]), np.asarray(curve[y])
+            if a.ndim != 1 or a.shape != b.shape or len(a) < 2 or not np.isfinite([a, b]).all() or not ((0 <= a) & (a <= 1) & (0 <= b) & (b <= 1)).all():
+                raise ValueError("Curves require matching finite coordinates in [0,1]")
+    fig, axes = plt.subplots(1, 2, figsize=(13, 5.4), layout="constrained")
+    for name, curve in curves.items():
+        color = GRAY if name == "Dummy" else BLUE if name.startswith("Logistic") else ORANGE
+        row = metrics.set_index("model").loc[name]
+        label = name.replace("Logistic Regression", "LR").replace("Random Forest", "RF")
+        axes[0].plot(curve["fpr"], curve["tpr"], color=color, label=f"{label}: AUC={row.roc_auc:.3f}")
+        axes[1].plot(curve["recall"], curve["precision"], color=color, label=f"{label}: AP={row.average_precision:.3f}")
+    axes[0].plot([0, 1], [0, 1], "--", color=GRAY, label="Chance ranking")
+    axes[1].axhline(prevalence, linestyle="--", color=GRAY, label=f"Prevalence={prevalence:.3f}")
+    axes[0].set(title="ROC curves — full chronological test set", xlabel="False positive rate", ylabel="True positive rate (recall)")
+    axes[1].set(title="Precision–recall curves — delayed class", xlabel="Recall", ylabel="Precision")
+    for ax in axes:
+        ax.set(xlim=(0, 1), ylim=(0, 1.02))
+        ax.legend(loc="lower right" if ax is axes[0] else "upper right", fontsize=9, frameon=True)
+    return _finish(fig, output_path)
+
+
+def plot_model_metrics(metrics: pd.DataFrame, *, output_path: Path | None = None) -> Figure:
+    """Compare bounded positive-class metrics at the conventional 0.5 threshold."""
+    columns = ["accuracy", "precision", "recall", "f1", "roc_auc", "average_precision"]
+    _numeric_table(metrics, columns)
+    _require_columns(metrics, ["model"], nonempty=True)
+    if not metrics.model.is_unique or not metrics[columns].ge(0).all().all() or not metrics[columns].le(1).all().all():
+        raise ValueError("Unique models and metrics in [0,1] required")
+    fig, ax = plt.subplots(figsize=(12, 5.5), layout="constrained")
+    x = np.arange(len(columns))
+    width = .8 / len(metrics)
+    for i, row in enumerate(metrics.itertuples(index=False)):
+        ax.bar(x - .4 + width * (i + .5), [getattr(row, c) for c in columns], width=width,
+               label=row.model, color=[GRAY, BLUE, ORANGE][i % 3])
+    ax.set(title="Model comparison — identical full test set, threshold = 0.5",
+           ylabel="Metric value (0–1)", xlabel="Evaluation metric", ylim=(0, 1.15),
+           xticks=x, xticklabels=["Accuracy", "Precision", "Recall", "F1", "ROC-AUC", "Average\nPrecision"])
+    ax.legend(loc="upper center", ncol=min(3, len(metrics)), fontsize=9, frameon=True)
+    return _finish(fig, output_path)
+
+
+def plot_feature_effects(effects: dict[str, pd.DataFrame], *, output_path: Path | None = None) -> Figure:
+    """Display mapped LR coefficients and RF impurity importances without causal claims."""
+    if not effects or set(effects) != {"Logistic Regression", "Random Forest"}:
+        raise ValueError("Both Logistic Regression and Random Forest feature tables are required")
+    for table in effects.values():
+        _numeric_table(table, ["value"])
+        _require_columns(table, ["feature"], nonempty=True)
+        if table.feature.isna().any() or not table.feature.is_unique:
+            raise ValueError("Feature names must be known and unique")
+    fig, axes = plt.subplots(1, 2, figsize=(15, 8.5), layout="constrained")
+    for ax, (family, table) in zip(axes, effects.items()):
+        part = table.head(12).iloc[::-1]
+        labels = part.feature.str.replace("categorical__", "", regex=False).str.replace("numeric__", "", regex=False)
+        ax.barh(labels, part.value, color=[ORANGE if value < 0 else BLUE for value in part.value])
+        ax.axvline(0, color=GRAY, linewidth=.8)
+        ax.set(title=family + " — top absolute effects", ylabel="Transformed training feature",
+               xlabel="Log-odds coefficient" if family == "Logistic Regression" else "Impurity importance (share)")
+        ax.tick_params(axis="y", labelsize=9)
+    fig.suptitle("Predictive associations; correlated features and category frequency affect rankings")
+    return _finish(fig, output_path)
