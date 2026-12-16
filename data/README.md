@@ -149,3 +149,34 @@ report, age <=60 minutes). It is not a forecast-time guarantee. The future model
 cutoff is 30 minutes before scheduled departure; historical weather is excluded
 from the prediction allowlist until real-time publication latency can be justified.
 No statistical imputation, scaling, encoding or training occurs in Stage 2.
+
+## Supplementary report analyses
+
+The raw flight header also contains `AIR_SYSTEM_DELAY`, `SECURITY_DELAY`,
+`AIRLINE_DELAY`, `LATE_AIRCRAFT_DELAY` and `WEATHER_DELAY`. These original fields
+are allocated minutes reported after a disruption, not weather observations or
+predeparture model inputs. They are not stored in the current SQLite schema.
+`src/reporting.py` reads them in blocks of 100,000 rows, verifies source row IDs,
+flight identities and outcomes against SQLite, then restricts cause summaries to
+the actual cleaned eligible flight IDs. A changed or reordered source is rejected.
+No schema migration or source mutation is required.
+
+`report.ipynb` shows each cause field's availability and source-wide missingness,
+registration coverage by outcome (including exactly 15 minutes), and observed
+allocated-minute statistics for eligible flights delayed >15 minutes. Missing
+allocations remain missing; means divide by recorded values and minute shares
+use observed allocated minutes only. Multiple reasons can apply to one flight.
+Airport and expanded weather tables read only needed columns of the existing
+cleaned Parquet dataset. All analyses use complete applicable cohorts, without
+sampling. Weather bins are fixed exploratory choices explained in the notebook;
+neither missing reports nor missing measurements become good-weather observations.
+
+## Report figures
+
+`src/visualization.py` writes the report's figures at 300 dpi under
+`processed/stage2/figures/`. PNG files remain ignored generated artifacts; executed
+chart outputs are embedded in the existing `report.ipynb`. All charts use complete
+applicable cohorts. Exact airline quartiles and Tukey whiskers read only airline
+code and arrival delay from the existing cleaned Parquet parts. Individual outlier
+markers are hidden for readability, while the report shows their counts and full
+min/max; neither source rows nor cleaned observations are removed for plotting.

@@ -6,6 +6,7 @@ Programming for Data Science final exam project, Topic 1. Stages 1 and 2 from th
 supplied five-page `EXAM.pdf` are implemented: relational SQLite ingestion, SQL,
 audited cleaning, deterministic feature engineering and an executed EDA notebook.
 Stage 4 defensive programming and unit testing are implemented in the third commit.
+Stage 5 visualisation and the expanded analytical report are implemented in the fourth commit.
 
 ## Business Problem
 
@@ -15,9 +16,13 @@ using information available before departure.
 
 ## Research Questions
 
-1. Which flight routes have the highest probability of delays exceeding 15 minutes?
-2. How do scheduled departure time, airline and weather conditions relate to flight delays?
-3. How accurately can machine learning models predict flight delays using information available before departure?
+1. Which routes and airports have the highest flight delay rates?
+2. Which departure hours and days of the week are associated with the highest delay rates?
+3. How are weather conditions associated with flight delays?
+4. How accurately can machine learning predict arrival delays exceeding 15 minutes?
+
+The notebook addresses questions 1–3 descriptively. Question 4 remains open until
+models are evaluated on a chronological holdout.
 
 ## Dataset Sources
 
@@ -56,13 +61,17 @@ policy: an observation timestamp alone does not prove real-time availability.
 │   ├── database.py          # Schema, loaders, atomic initialization, CLI
 │   ├── fetch_weather.py     # Reproducible real-weather download
 │   ├── queries.py           # SQL aggregations returning DataFrames
-│   └── processing.py        # DataProcessor, cleaning audit, features and Pandas EDA
+│   ├── processing.py        # DataProcessor, cleaning audit, features and Pandas EDA
+│   ├── reporting.py         # Report summaries, exact box statistics and raw delay-cause extraction
+│   └── visualization.py     # Reusable Matplotlib/Seaborn figures and 300 dpi export
 ├── tests/
 │   ├── __init__.py
 │   ├── test_database.py
 │   ├── test_processing.py
-│   └── test_defensive.py
-├── report.ipynb             # Executed Stage 2 analytical draft
+│   ├── test_defensive.py
+│   ├── test_reporting.py
+│   └── test_visualization.py
+├── report.ipynb             # Executed full-cohort analytical report; ML question pending
 ├── requirements.txt
 ├── README.md
 └── .gitignore
@@ -211,8 +220,8 @@ setup. The repository-local fallback completed **101 tests**, including every or
 The standard command also passed 101 tests after setting a writable `TEMP`/`TMP`,
 with one environment-specific pytest-cache permission warning. Disabling the cache
 with the documented fallback avoids that warning. SHA-256 checks confirmed that
-the source SQLite snapshot and all four raw CSVs remained unchanged; the executed
-notebook and previous test modules were not edited.
+the source SQLite snapshot and all four raw CSVs remained unchanged. At that
+checkpoint, the executed notebook and previous test modules were not edited.
 
 ### Test Coverage
 
@@ -345,7 +354,7 @@ The default output directory is `data/processed/stage2/`, excluded from Git:
   class balance, histogram and weekday/hour pivot.
 - `manifest.json`: actual counts, time policies and SHA-256 fingerprints of the
   source database and processing/join code. The manifest is written only on success.
-- `figures/`: five report plots generated when running the notebook.
+- `figures/`: report plots generated at 300 dpi when running the notebook.
 
 Only compact EDA columns are read back once to compute exact full-cohort medians,
 group statistics and the pivot. Plot bins and all main statistics use the complete
@@ -373,17 +382,79 @@ python -m jupyter lab report.ipynb
 
 Select **Python (Flight Delay Project)**, then **Restart Kernel and Run All Cells**
 from the repository root. The notebook calls the modules in `src/`, reuses outputs
-only when hashes match, and retains executed tables and five labeled plots. Its
-twelve sections cover the problem, data/database, quality, cleaning, features, EDA,
-computed findings, limitations and next steps. It is a draft, not the final polished
-or rendered submission report.
+only when hashes match, and retains its executed tables and plots. Its twelve
+sections cover the questions, data/database, quality, cleaning, features, expanded
+EDA, findings, limitations, next steps and reproducibility. ML evaluation and the
+rendered submission export remain pending.
+
+`MIN_ROUTE_FLIGHTS` and `MIN_AIRPORT_FLIGHTS` in the setup cell configure the
+minimum eligible count for route and airport rankings (100 by default). The report
+shows Top 10 routes, Top 10 origin/destination airports, airline means/medians,
+hour/weekday/month patterns, the weekday/hour pivot and four weather dimensions.
+Identified route/airport rankings exclude unresolved October BTS airport pairs;
+time and airline summaries retain them. Every result uses the full available cohort;
+no random sample is used. Weather counts refer to matched flights, with unknown
+measurements separate and distinct station/time counts shown to expose report reuse.
+
+`src/reporting.py` supplements the existing processor without modifying ingestion
+or the source database. Original delay-cause columns are streamed from the raw CSV,
+with row identities/outcomes checked against SQLite before linking to cleaned IDs.
+Coverage is measured over all source flights; allocated-minute summaries use cleaned
+eligible arrivals delayed >15 minutes. Recorded zeros and missing allocations stay
+distinct. The reporting threshold of >=15 minutes differs from the strict project
+target, so exactly-15-minute flights are shown separately. Delay causes remain
+excluded from prediction inputs.
+
+The expanded report adds 12 small fixture tests for cohort denominators, weather
+boundaries and missingness, unavailable causes and source alignment. A further
+31 visualization tests verify plotted values, exact box statistics, counts, sorting,
+300 dpi PNG export, missing data and invalid inputs. The complete suite passes
+**144 tests**, including all previous 101 cases. The current notebook executes
+18 code cells and retains ten figures with labeled axes and calculated English
+interpretations. All ten PNG files were visually reviewed and checked for 300 dpi.
+
+## Stage 5: Data Visualisation
+
+Install the updated requirements, including Seaborn, then restart and run the
+existing notebook. `src/visualization.py` owns chart construction and exports;
+the notebook calls its functions and places each chart beside its analytical table.
+The white-background theme, restrained blue/orange/gray palette, readable font sizes
+and 300 dpi exports are shared. Figures are saved under
+`data/processed/stage2/figures/` and embedded in `report.ipynb`.
+
+| Figure | Function / data policy |
+| --- | --- |
+| Arrival delay histogram | `plot_arrival_distribution`: all existing full-range histogram counts; 15-minute marker; logarithmic flight-count axis; no trimmed observations |
+| Airline arrival-delay boxplot | `plot_airline_boxplot`: exact full-cohort Q1/median/Q3 and Tukey whiskers from `airline_boxplot_statistics`; individual outlier markers hidden, counts and min/max displayed; no observations deleted |
+| Hourly delay-rate line | `plot_hourly_delay`: local scheduled hours, annotated maximum and weighted overall delay-rate reference |
+| Weekday/hour heatmap | `plot_weekday_hour_heatmap`: existing Pandas pivot, Monday–Sunday order, percentages and masked unknown cells |
+| Top 10 identified routes | `plot_routes`: configurable minimum count, percentage/count annotations, numeric BTS IDs excluded |
+| Origin airports, destination airports and airlines | Three `plot_performance` figures with sorted categories, percentages and counts; identified airport rankings exclude October |
+| Weather categories | `plot_weather_comparisons`: precipitation, visibility, wind and temperature panels; matched ATL/JFK/LAX flights only, unknown readings explicit |
+| Registered delay causes | `plot_delay_reasons`: shares of observed allocated cause minutes for eligible arrivals delayed >15 minutes; missing allocations remain unknown |
+
+All figures use complete applicable cohorts, including exact boxplot statistics;
+there is no plot sample or random-state dependency. Outliers remain in the dataset.
+The existing processor cache is reused when its fingerprint matches; changing plot
+style does not trigger another cleaning run. Only the compact columns needed for
+supplementary statistics are read from existing Parquet parts.
+
+| Stage 5 requirement from EXAM.pdf | Evidence |
+| --- | --- |
+| At least three distinct informative visualization types | Histogram, boxplot, line chart, heatmap and horizontal/vertical bar charts |
+| Clear titles, labeled axes and units | Every figure has titles and labels; percentages, minutes, counts and weather units are explicit |
+| Brief written interpretation for every plot | Calculated findings, research-question relevance and limitations directly below each figure |
+
+The report preserves the cleaning audit, four research questions, class distribution
+and leakage policy. No ML models are fitted. Rendered HTML/PDF submission export
+and predictive evaluation remain later deliverables.
 
 ## Current Project Status
 
-Stages 1, 2 and 4 are implemented. The DataProcessor class retains the existing
+Stages 1, 2, 4 and 5 are implemented. The DataProcessor class retains the existing
 modular architecture. Raw data, SQLite and processed
-Parquet files remain local artifacts. The executed EDA draft includes preliminary
-visualizations; model training and final report presentation remain future work.
+Parquet files remain local artifacts. The executed analytical report includes
+modular, print-resolution visualizations; model training and submission export remain future work.
 
 The real-data initialization completed with 5,819,079 flights, 629 airport identifiers
 (322 supplied IATA rows and 307 observed numeric BTS identifiers), 14 airlines and
@@ -418,7 +489,7 @@ shows coverage by airport/month and states the resulting seasonal/geographic bia
    (completed in the second commit); verified historical airport crosswalk remains unavailable.
 3. Stage 3: refine architecture as later modeling responsibilities emerge; DataProcessor exists.
 4. Stage 4: defensive programming, invariant checks and unit tests (completed in the third commit).
-5. Stage 5: refine the draft visualizations and written report presentation.
+5. Stage 5: reusable visualizations and the expanded analytical report (completed in the fourth commit).
 6. Stage 6: leakage-safe preprocessing with ColumnTransformer/Pipeline, chronological
    train/test split, two algorithms and appropriate classification metrics.
 
