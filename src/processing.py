@@ -9,13 +9,18 @@ from collections.abc import Iterator
 from contextlib import closing
 import hashlib
 import json
+import logging
 from pathlib import Path
+import shutil
+import sqlite3
 import sys
+import tempfile
 
 import numpy as np
 import pandas as pd
 
-from src.database import DEFAULT_DATABASE, PROJECT_ROOT, get_connection
+from src.database import (DEFAULT_DATABASE, PROJECT_ROOT, get_connection,
+                          validate_file_path, validate_positive_integer)
 from src.queries import WEATHER_JOIN
 
 FLIGHT_COLUMNS = [
@@ -37,27 +42,73 @@ ANALYSIS_COLUMNS = ["arrival_delay", "is_delayed", "airline_code", "origin_airpo
                     "has_precipitation", "weather_available", "airport_identifier_unresolved"]
 WEATHER_BOUNDS = {"temperature_f": (-150, 150), "wind_speed_knots": (0, 250),
                   "precipitation_inches": (0, 20), "visibility_miles": (0, 200)}
+EXCLUDED_PREDICTION_FEATURES = {
+    "arrival_delay", "departure_delay", "is_delayed", "cancelled", "diverted",
+    "actual_arrival", "actual_departure", "air_time", "taxi_in", "taxi_out",
+    "air_system_delay", "security_delay", "airline_delay", "late_aircraft_delay", "weather_delay",
+    "delay_rate_pct", "mean_arrival_delay", "median_arrival_delay",
+    *WEATHER_COLUMNS, "has_precipitation", "weather_available",
+}
+LOGGER = logging.getLogger(__name__)
 
 
-def _require_columns(frame: pd.DataFrame, columns: list[str]) -> None:
+def _require_columns(frame: pd.DataFrame, columns: list[str], *, nonempty: bool = False) -> None:
     """Raise a useful schema error instead of a downstream ambiguous KeyError."""
+    if not isinstance(frame, pd.DataFrame):
+        raise ValueError("Input must be a pandas DataFrame")
+    if not frame.columns.is_unique:
+        raise ValueError("DataFrame column names must be unique")
     missing = set(columns) - set(frame.columns)
     if missing:
         raise ValueError(f"Missing required columns: {', '.join(sorted(missing))}")
+    if nonempty and frame.empty:
+        raise ValueError("Input DataFrame must not be empty")
+
+
+def _require_numeric(frame: pd.DataFrame, columns: list[str]) -> None:
+    """Require finite numeric values or missing data after the explicit type-correction step."""
+    _require_columns(frame, columns)
+    for name in columns:
+        values = frame[name].dropna()
+        if not values.empty and (not pd.api.types.is_numeric_dtype(values)
+                                 or values.isin([np.inf, -np.inf]).any()):
+            raise ValueError(f"Column {name} must contain finite numeric values or missing data; run correct_data_types first")
+
+
+def _require_binary(frame: pd.DataFrame, columns: list[str]) -> None:
+    """Accept nullable binary flags, rejecting unexpected status labels explicitly."""
+    _require_numeric(frame, columns)
+    for name in columns:
+        if not frame[name].dropna().isin([0, 1]).all():
+            raise ValueError(f"Column {name} must contain only 0, 1 or missing values")
+
+
+def _require_datetime(frame: pd.DataFrame, columns: list[str]) -> None:
+    """Explain an uncorrected datetime column before accessing the Pandas dt accessor."""
+    _require_columns(frame, columns)
+    for name in columns:
+        if not pd.api.types.is_datetime64_any_dtype(frame[name]):
+            raise ValueError(f"Column {name} must have datetime dtype; run correct_data_types first")
 
 
 def _file_hash(path: Path) -> str:
     """Hash a file incrementally without holding its bytes in memory."""
     digest = hashlib.sha256()
-    with path.open("rb") as stream:
-        for block in iter(lambda: stream.read(1024 * 1024), b""):
-            digest.update(block)
+    path = validate_file_path(path, "hash input")
+    try:
+        with path.open("rb") as stream:
+            for block in iter(lambda: stream.read(1024 * 1024), b""):
+                digest.update(block)
+    except PermissionError as error:
+        raise PermissionError(f"Cannot read {path} to calculate SHA-256: {error}") from error
     return digest.hexdigest()
 
 
 def delay_summary(frame: pd.DataFrame, group: str) -> pd.DataFrame:
     """Calculate descriptive group metrics with Pandas, keeping unknown groups explicit."""
     _require_columns(frame, [group, "is_delayed", "arrival_delay"])
+    _require_numeric(frame, ["arrival_delay"])
+    _require_binary(frame, ["is_delayed"])
     result = frame.groupby(group, observed=True, dropna=False).agg(
         flight_count=("is_delayed", "size"), delayed_flight_count=("is_delayed", "sum"),
         mean_arrival_delay=("arrival_delay", "mean"), median_arrival_delay=("arrival_delay", "median")
@@ -78,10 +129,13 @@ class DataProcessor:
                  output_dir: Path = PROJECT_ROOT / "data/processed/stage2",
                  chunksize: int = 100_000, min_route_flights: int = 100) -> None:
         """Configure local paths, a positive read size and the route ranking threshold."""
-        if chunksize < 1 or min_route_flights < 1:
-            raise ValueError("chunksize and min_route_flights must be positive")
-        self.database_path = Path(database_path)
-        self.output_dir = Path(output_dir)
+        validate_positive_integer(chunksize, "chunksize")
+        validate_positive_integer(min_route_flights, "min_route_flights")
+        try:
+            self.database_path = Path(database_path)
+            self.output_dir = Path(output_dir)
+        except TypeError as error:
+            raise ValueError("database_path and output_dir must be filesystem paths") from error
         self.chunksize = chunksize
         self.min_route_flights = min_route_flights
         self._iata: set[str] | None = None
@@ -89,14 +143,37 @@ class DataProcessor:
 
     def _reference_codes(self) -> tuple[set[str], set[str]]:
         """Read the small reference keys once; no BTS-to-IATA mapping is inferred."""
-        if not self.database_path.is_file():
-            raise FileNotFoundError(f"SQLite database not found: {self.database_path}")
+        validate_file_path(self.database_path, "SQLite database")
         if self._iata is None or self._airlines is None:
-            with closing(get_connection(self.database_path)) as connection:
+            with closing(get_connection(self.database_path, read_only=True)) as connection:
+                self._validate_schema(connection)
                 self._iata = {row[0] for row in connection.execute(
                     "SELECT airport_code FROM airports WHERE code_system = 'IATA'")}
                 self._airlines = {row[0] for row in connection.execute("SELECT airline_code FROM airlines")}
         return self._iata, self._airlines
+
+    @staticmethod
+    def _validate_schema(connection: sqlite3.Connection) -> None:
+        """Check selected source columns and primary keys before writing any output artifacts."""
+        required = {"flights": FLIGHT_COLUMNS, "airports": ["airport_code", "code_system"],
+                    "airlines": ["airline_code"], "weather": ["airport_code", "observed_at_utc", *WEATHER_COLUMNS]}
+        keys = {"flights": {"flight_id"}, "airports": {"airport_code"},
+                "airlines": {"airline_code"}, "weather": {"airport_code", "observed_at_utc"}}
+        for table, columns in required.items():
+            info = connection.execute(f"PRAGMA table_info({table})").fetchall()
+            missing = set(columns) - {row[1] for row in info}
+            if missing:
+                raise sqlite3.OperationalError(f"Invalid SQLite schema: {table} is missing columns {', '.join(sorted(missing))}")
+            if {row[1] for row in info if row[5]} != keys[table]:
+                raise sqlite3.OperationalError(f"Invalid SQLite schema: {table} has an unexpected primary key")
+
+    def _read_sql(self, sql: str, params: tuple = ()) -> pd.DataFrame:
+        """Translate Pandas' SQLite wrapper errors while closing the read-only connection."""
+        try:
+            with closing(get_connection(self.database_path, read_only=True)) as connection:
+                return pd.read_sql_query(sql, connection, params=params)
+        except pd.errors.DatabaseError as error:
+            raise sqlite3.DatabaseError(f"Cannot query SQLite database {self.database_path}: {error}") from error
 
     def load_data(self) -> Iterator[pd.DataFrame]:
         """Yield whole-date chunks, ensuring duplicate flight keys cannot straddle chunks.
@@ -108,12 +185,13 @@ class DataProcessor:
         self._reference_codes()
         columns = ", ".join(FLIGHT_COLUMNS)
         carry = pd.DataFrame()
-        with closing(get_connection(self.database_path)) as connection:
-            connection.execute("PRAGMA query_only = ON")
-            for chunk in pd.read_sql_query(
+        with closing(get_connection(self.database_path, read_only=True)) as connection:
+            self._validate_schema(connection)
+            chunks = pd.read_sql_query(
                 f"SELECT {columns} FROM flights ORDER BY flight_date, flight_id",
                 connection, chunksize=self.chunksize
-            ):
+            )
+            for chunk in chunks:
                 if chunk.empty:
                     continue
                 combined = pd.concat([carry, chunk], ignore_index=True)
@@ -128,9 +206,7 @@ class DataProcessor:
 
     def diagnose_data(self, frame: pd.DataFrame) -> dict[str, pd.DataFrame]:
         """Describe a supplied frame without changing it; process combines full-data diagnostics."""
-        _require_columns(frame, FLIGHT_COLUMNS)
-        if frame.empty:
-            raise ValueError("Cannot diagnose an empty frame")
+        _require_columns(frame, FLIGHT_COLUMNS, nonempty=True)
         quality = pd.DataFrame({
             "column": frame.columns, "dtype": frame.dtypes.astype(str).to_numpy(),
             "missing_count": frame.isna().sum().to_numpy(),
@@ -144,8 +220,9 @@ class DataProcessor:
             "value": [len(frame), frame.shape[1], frame.cancelled.eq(1).sum(),
                       frame.diverted.eq(1).sum(), frame.arrival_delay.isna().sum(),
                       key_duplicates, exact_duplicates]})
+        numeric = frame.select_dtypes(include="number")
         return {"quality": quality, "overview": overview,
-                "descriptive": frame.select_dtypes(include="number").describe().T}
+                "descriptive": numeric.describe().T if numeric.shape[1] else pd.DataFrame()}
 
     def correct_data_types(self, frame: pd.DataFrame) -> pd.DataFrame:
         """Coerce invalid scalars to missing and retain originals for identifier auditing."""
@@ -186,6 +263,13 @@ class DataProcessor:
 
     def handle_anomalies(self, frame: pd.DataFrame) -> pd.DataFrame:
         """Flag structural failures and mask suspect measurements, preserving genuine delay tails."""
+        _require_columns(frame, FLIGHT_COLUMNS)
+        _require_datetime(frame, ["flight_date", "scheduled_departure"])
+        _require_numeric(frame, ["scheduled_hour", "distance", "arrival_delay"])
+        _require_binary(frame, ["cancelled", "diverted"])
+        for name in ["origin_airport", "destination_airport", "airline_code"]:
+            if not frame[name].dropna().map(lambda value: isinstance(value, str)).all():
+                raise ValueError(f"Column {name} must contain string identifiers; run correct_data_types first")
         iata, airlines = self._reference_codes()
         result = frame.copy()
         result["airport_identifier_unresolved"] = (
@@ -215,6 +299,7 @@ class DataProcessor:
 
     def handle_missing_values(self, frame: pd.DataFrame) -> pd.DataFrame:
         """Keep unknown values and add missing indicators without learning any imputation statistic."""
+        _require_columns(frame, ["distance"])
         result = frame.copy()
         for name in ["distance", *WEATHER_COLUMNS]:
             if name in result:
@@ -224,6 +309,8 @@ class DataProcessor:
     def filter_eligible_flights(self, frame: pd.DataFrame) -> pd.DataFrame:
         """Keep known outcomes of noncancelled, nondiverted flights with usable core fields."""
         _require_columns(frame, ["cancelled", "diverted", "arrival_delay"])
+        _require_numeric(frame, ["arrival_delay"])
+        _require_binary(frame, ["cancelled", "diverted"])
         valid = frame.cancelled.eq(0) & frame.diverted.eq(0) & frame.arrival_delay.notna()
         if "structural_invalid" in frame:
             valid &= ~frame.structural_invalid
@@ -232,40 +319,61 @@ class DataProcessor:
     def create_target(self, frame: pd.DataFrame) -> pd.DataFrame:
         """Create a nullable binary target; unknown/excluded outcomes stay unknown."""
         _require_columns(frame, ["arrival_delay", "cancelled", "diverted"])
+        _require_numeric(frame, ["arrival_delay"])
+        _require_binary(frame, ["cancelled", "diverted"])
         result = frame.copy()
         eligible = result.arrival_delay.notna() & result.cancelled.eq(0) & result.diverted.eq(0)
         result["is_delayed"] = result.arrival_delay.gt(15).astype("Int8").where(eligible.fillna(False))
+        assert result.is_delayed.dropna().isin([0, 1]).all(), "Known targets must be binary"
+        assert result.loc[~eligible.fillna(False), "is_delayed"].isna().all(), "Excluded outcomes must not receive a target"
         return result
 
     def merge_weather(self, frame: pd.DataFrame) -> pd.DataFrame:
         """Reuse the Stage 1 backward-60-minute SQL join, then validate a one-to-one Pandas merge."""
-        _require_columns(frame, ["flight_id", "scheduled_departure_utc"])
+        _require_columns(frame, ["flight_id", "scheduled_departure_utc"], nonempty=True)
+        _require_numeric(frame, ["flight_id"])
         if frame.flight_id.isna().any() or frame.flight_id.duplicated().any():
             raise ValueError("Flight IDs must be present and unique before weather merge")
         if any(name in frame for name in ["observed_at_utc", *WEATHER_COLUMNS]):
             raise ValueError("Weather has already been joined to this frame")
-        if frame.empty:
-            raise ValueError("Cannot merge weather into an empty frame")
+        if not frame.flight_id.gt(0).all() or not frame.flight_id.mod(1).eq(0).all():
+            raise ValueError("Flight IDs must be positive integers before weather merge")
         fields = ", ".join(f"w.{name}" for name in ["observed_at_utc", *WEATHER_COLUMNS])
-        with closing(get_connection(self.database_path)) as connection:
-            weather = pd.read_sql_query(f"""
+        weather = self._read_sql(f"""
                 SELECT f.flight_id, {fields} FROM flights f {WEATHER_JOIN}
                 WHERE f.flight_id BETWEEN ? AND ? AND w.observed_at_utc IS NOT NULL
-            """, connection, params=(int(frame.flight_id.min()), int(frame.flight_id.max())))
-        result = frame.merge(weather, on="flight_id", how="left", validate="one_to_one", sort=False)
+            """, params=(int(frame.flight_id.min()), int(frame.flight_id.max())))
+        try:
+            result = frame.merge(weather, on="flight_id", how="left", validate="one_to_one", sort=False)
+        except pd.errors.MergeError as error:
+            raise ValueError(f"Weather merge must match at most one report per flight: {error}") from error
         if len(result) != len(frame) or not result.flight_id.is_unique:
             raise ValueError("Weather merge changed flight cardinality")
         observed = pd.to_datetime(result.observed_at_utc, utc=True, errors="coerce")
+        if (result.observed_at_utc.notna() & observed.isna()).any():
+            raise ValueError("Weather join returned an invalid observation timestamp")
         scheduled = pd.to_datetime(result.scheduled_departure_utc, utc=True, errors="coerce")
         age = (scheduled - observed).dt.total_seconds().div(60)
         if (observed.notna() & ~age.between(0, 60)).any():
             raise ValueError("Weather observation violates the retrospective time window")
         result["observed_at_utc"] = observed
         result["weather_available"] = observed.notna()
+        assert len(result) == len(frame), "Weather JOIN must preserve the input row count"
+        assert result.flight_id.is_unique, "Weather JOIN must preserve unique flight IDs"
         return result
 
     def engineer_features(self, frame: pd.DataFrame) -> pd.DataFrame:
         """Create deterministic calendar, route, distance and retrospective weather features."""
+        _require_columns(frame, ["flight_date", "scheduled_hour", "distance", "origin_airport",
+                                 "destination_airport", "airport_identifier_unresolved", "precipitation_inches"])
+        _require_datetime(frame, ["flight_date"])
+        _require_numeric(frame, ["scheduled_hour", "distance", "precipitation_inches"])
+        _require_binary(frame, ["airport_identifier_unresolved"])
+        if frame.airport_identifier_unresolved.isna().any():
+            raise ValueError("Feature engineering requires known airport resolution flags")
+        if frame.flight_date.isna().any() or frame.scheduled_hour.isna().any() or not (
+                frame.scheduled_hour.between(0, 23) & frame.scheduled_hour.mod(1).eq(0)).all():
+            raise ValueError("Feature engineering requires valid dates and scheduled_hour integers in 0-23")
         result = frame.copy()
         result["day_of_week"] = result.flight_date.dt.day_of_week.astype("Int8")
         result["month"] = result.flight_date.dt.month.astype("Int8")
@@ -281,17 +389,27 @@ class DataProcessor:
             ~result.airport_identifier_unresolved).astype("string[pyarrow]")
         result["has_precipitation"] = result.precipitation_inches.gt(0).astype("boolean").where(
             result.precipitation_inches.notna())
+        assert result.scheduled_hour.between(0, 23).all(), "Valid scheduled hours must be 0-23"
         return result
 
     def prediction_features(self, frame: pd.DataFrame) -> pd.DataFrame:
         """Select only planned predeparture inputs; weather and outcome fields are excluded."""
         _require_columns(frame, PREDICTION_FEATURES + ["airport_identifier_unresolved"])
+        _require_binary(frame, ["airport_identifier_unresolved"])
+        if frame.airport_identifier_unresolved.isna().any():
+            raise ValueError("Airport resolution status must not be missing for prediction inputs")
         if frame.airport_identifier_unresolved.any():
             raise ValueError("Resolve or separately restrict airport identifiers before constructing ML inputs")
-        return frame[PREDICTION_FEATURES].copy()
+        forbidden = set(PREDICTION_FEATURES) & EXCLUDED_PREDICTION_FEATURES
+        if forbidden:
+            raise ValueError(f"Prediction allowlist contains excluded features: {', '.join(sorted(forbidden))}")
+        result = frame[PREDICTION_FEATURES].copy()
+        assert not set(result) & EXCLUDED_PREDICTION_FEATURES, "Prediction inputs must not contain target leakage"
+        return result
 
     def feature_dictionary(self, frame: pd.DataFrame) -> pd.DataFrame:
         """Document engineered and audit variables and the explicit future model allowlist."""
+        _require_columns(frame, [])
         descriptions = {
             "flight_date": ("Original scheduled service date; calendar feature source", "date"),
             "scheduled_departure": ("Scheduled origin-local departure timestamp", "local datetime"),
@@ -342,6 +460,8 @@ class DataProcessor:
     def create_eda_tables(self, frame: pd.DataFrame) -> dict[str, pd.DataFrame]:
         """Build full-population groupby, pivot and histogram tables without fitting a model."""
         _require_columns(frame, ANALYSIS_COLUMNS)
+        _require_numeric(frame, ["arrival_delay", "scheduled_hour"])
+        _require_binary(frame, ["is_delayed", "weather_available", "airport_identifier_unresolved"])
         if frame.empty:
             raise ValueError("No eligible flights remain for EDA")
         tables = {f"delay_by_{group}": delay_summary(frame, group) for group in
@@ -387,32 +507,110 @@ class DataProcessor:
 
     def load_results(self) -> dict[str, pd.DataFrame]:
         """Read the small report tables, not the multi-million-row cleaned dataset."""
-        manifest = self.output_dir / "manifest.json"
-        if not manifest.is_file():
-            raise FileNotFoundError("Stage 2 outputs are absent; run python -m src.processing")
-        names = json.loads(manifest.read_text(encoding="utf-8"))["tables"]
-        return {name: pd.read_parquet(self.output_dir / f"{name}.parquet") for name in names}
+        manifest = self._read_manifest()
+        tables = {}
+        for name in manifest["tables"]:
+            path = validate_file_path(self.output_dir / f"{name}.parquet", "processed Parquet")
+            try:
+                tables[name] = pd.read_parquet(path)
+            except PermissionError as error:
+                raise PermissionError(f"Cannot read processed table {path}: {error}") from error
+            except ValueError as error:
+                raise ValueError(f"Invalid processed Parquet table {path}: {error}") from error
+        self.validate_cleaning_audit(tables["cleaning_audit"], manifest["counts"]["eligible"])
+        return tables
+
+    def _read_manifest(self) -> dict:
+        """Validate cache metadata and restrict table names to safe single filenames."""
+        path = validate_file_path(self.output_dir / "manifest.json", "processed manifest")
+        try:
+            manifest = json.loads(path.read_text(encoding="utf-8"))
+        except (ValueError, UnicodeError) as error:
+            raise ValueError(f"Invalid processed manifest {path}: {error}") from error
+        except PermissionError as error:
+            raise PermissionError(f"Cannot read processed manifest {path}: {error}") from error
+        if not isinstance(manifest, dict):
+            raise ValueError(f"Processed manifest must be a JSON object: {path}")
+        names, counts = manifest.get("tables"), manifest.get("counts")
+        if (not isinstance(names, list) or not names
+                or not all(isinstance(name, str) and name.isidentifier() for name in names)
+                or len(names) != len(set(names))
+                or not {"cleaning_audit", "class_balance", "feature_dictionary"}.issubset(names)
+                or not isinstance(counts, dict) or not isinstance(manifest.get("fingerprint"), dict)
+                or isinstance(counts.get("eligible"), bool)
+                or not isinstance(counts.get("eligible"), int) or counts["eligible"] < 0):
+            raise ValueError(f"Invalid processed manifest schema: {path}")
+        return manifest
+
+    def _validate_output_directory(self) -> Path:
+        """Reject source ancestors, files and unrelated directories before replacing outputs."""
+        output = self.output_dir.resolve()
+        if self.database_path.resolve().is_relative_to(output):
+            raise ValueError(f"Processed output directory must not contain the source database: {output}")
+        if output.exists():
+            if not output.is_dir():
+                raise ValueError(f"Processed output path must be a directory: {output}")
+            entries = {path.name for path in output.iterdir()}
+            if entries:
+                manifest = self._read_manifest()
+                owned = {"manifest.json", "cleaned", "unresolved_airports", "figures"}
+                owned.update(f"{name}.parquet" for name in manifest["tables"])
+                if entries - owned:
+                    raise ValueError(f"Processed output directory contains unrelated files: {sorted(entries - owned)}")
+        return output
 
     def process(self, reuse_existing: bool = False) -> dict[str, pd.DataFrame]:
         """Run audited cleaning, save eligible and unresolved records, and calculate exact EDA.
 
         Cache reuse requires matching SHA-256 hashes of the database and pipeline code.
-        A manifest is published last; failed runs cannot be mistaken for complete outputs.
+        Build in a sibling staging directory. Publication failures restore the previous
+        snapshot; an unsuccessful rollback retains its backup and reports the path.
         """
+        if not isinstance(reuse_existing, bool):
+            raise ValueError("reuse_existing must be a boolean")
         self._reference_codes()
+        output = self._validate_output_directory()
         fingerprint = self._fingerprint()
         manifest_path = self.output_dir / "manifest.json"
         if reuse_existing and manifest_path.is_file():
-            manifest = json.loads(manifest_path.read_text(encoding="utf-8"))
+            manifest = self._read_manifest()
             if manifest["fingerprint"] == fingerprint:
                 return self.load_results()
-        self.output_dir.mkdir(parents=True, exist_ok=True)
-        manifest_path.unlink(missing_ok=True)
+        output.parent.mkdir(parents=True, exist_ok=True)
+        stage = Path(tempfile.mkdtemp(prefix=f".{output.name}-staging-", dir=output.parent)).resolve()
+        # Every recursive cleanup/move stays in this newly created, explicitly checked parent.
+        if stage.parent != output.parent:
+            raise ValueError("Staging directory escaped the processed output parent")
+        snapshot, backup = stage / "snapshot", stage / "previous"
+        retain_backup = False
+        try:
+            snapshot.mkdir()
+            tables = self._process_snapshot(snapshot, fingerprint)
+            if output.exists():
+                output.rename(backup)
+            try:
+                snapshot.rename(output)
+            except OSError as error:
+                if backup.exists():
+                    try:
+                        backup.rename(output)
+                    except OSError as rollback_error:
+                        retain_backup = True
+                        raise OSError(f"Cannot publish results to {output} ({error}); previous results are preserved at {backup}; restore failed: {rollback_error}") from rollback_error
+                raise type(error)(f"Cannot publish processed results to {output}: {error}") from error
+            return tables
+        finally:
+            if not retain_backup:
+                try:
+                    shutil.rmtree(stage)
+                except OSError as error:
+                    LOGGER.warning("Could not remove owned staging directory %s: %s", stage, error)
+
+    def _process_snapshot(self, output_dir: Path, fingerprint: dict) -> dict[str, pd.DataFrame]:
+        """Build a complete set of artifacts in an isolated, newly created directory."""
+        manifest_path = output_dir / "manifest.json"
         for directory in ["cleaned", "unresolved_airports"]:
-            folder = self.output_dir / directory
-            folder.mkdir(exist_ok=True)
-            for part in folder.glob("part-*.parquet"):
-                part.unlink()
+            (output_dir / directory).mkdir()
         totals = dict.fromkeys(["input", "duplicates", "structural", "cancelled", "diverted", "unknown_target", "eligible"], 0)
         before: dict = {}
         after: dict = {}
@@ -436,7 +634,7 @@ class DataProcessor:
                 anomalies[name] = anomalies.get(name, 0) + int(checked[name].sum())
             unresolved = checked.loc[checked.airport_identifier_unresolved]
             if not unresolved.empty:
-                unresolved.to_parquet(self.output_dir / "unresolved_airports" / f"part-{index:04d}.parquet", index=False)
+                unresolved.to_parquet(output_dir / "unresolved_airports" / f"part-{index:04d}.parquet", index=False)
             remaining = checked.loc[~checked.structural_invalid]
             totals["structural"] += len(checked) - len(remaining)
             totals["cancelled"] += int(remaining.cancelled.eq(1).sum())
@@ -447,11 +645,12 @@ class DataProcessor:
             cleaned = self.filter_eligible_flights(checked)
             cleaned = self.engineer_features(self.create_target(cleaned))
             if not cleaned.empty:
-                assert cleaned.flight_id.is_unique and cleaned.is_delayed.notna().all()
-                assert cleaned.is_delayed.isin([0, 1]).all()
-                assert cleaned.is_delayed.eq(cleaned.arrival_delay.gt(15).astype("Int8")).all()
+                assert set(ANALYSIS_COLUMNS).issubset(cleaned.columns), "Processed analysis columns must exist"
+                assert cleaned.flight_id.is_unique and cleaned.is_delayed.notna().all(), "Eligible targets and IDs must be present and unique"
+                assert cleaned.is_delayed.isin([0, 1]).all(), "Eligible targets must be binary"
+                assert cleaned.is_delayed.eq(cleaned.arrival_delay.gt(15).astype("Int8")).all(), "Targets must match the strict 15-minute boundary"
                 self._accumulate_quality(after, cleaned[joined.columns])
-                cleaned.to_parquet(self.output_dir / "cleaned" / f"part-{index:04d}.parquet", index=False)
+                cleaned.to_parquet(output_dir / "cleaned" / f"part-{index:04d}.parquet", index=False)
                 totals["eligible"] += len(cleaned)
                 if feature_dictionary.empty:
                     feature_dictionary = self.feature_dictionary(cleaned)
@@ -483,19 +682,39 @@ class DataProcessor:
             removed = totals[name]
             audit.append([name, running, removed, running - removed])
             running -= removed
-        assert running == totals["eligible"]
+        assert running == totals["eligible"], "Every input row must reconcile with the sequential cleaning audit"
         tables["cleaning_audit"] = pd.DataFrame(audit, columns=["stage", "before_rows", "removed_rows", "after_rows"])
+        self.validate_cleaning_audit(tables["cleaning_audit"], totals["eligible"])
         # Read only compact EDA columns once; the rich cleaned dataset stays partitioned on disk.
-        analysis = pd.read_parquet(self.output_dir / "cleaned", columns=ANALYSIS_COLUMNS)
+        analysis = pd.read_parquet(output_dir / "cleaned", columns=ANALYSIS_COLUMNS)
         if len(analysis) != totals["eligible"]:
             raise ValueError("Persisted eligible row count does not match the audit")
         tables.update(self.create_eda_tables(analysis))
         for name, table in tables.items():
-            table.to_parquet(self.output_dir / f"{name}.parquet", index=True)
+            table.to_parquet(output_dir / f"{name}.parquet", index=True)
         manifest_path.write_text(json.dumps({"fingerprint": fingerprint, "counts": totals,
             "tables": list(tables), "weather_policy": "retrospective <= departure, age <=60 minutes",
             "prediction_cutoff": "scheduled departure minus 30 minutes; weather excluded until latency verified"}, indent=2) + "\n", encoding="utf-8")
         return tables
+
+    @staticmethod
+    def validate_cleaning_audit(audit: pd.DataFrame, eligible_rows: int) -> None:
+        """Check nonnegative integer counts, step continuity and exact row conservation."""
+        columns = ["stage", "before_rows", "removed_rows", "after_rows"]
+        _require_columns(audit, columns, nonempty=True)
+        _require_numeric(audit, columns[1:])
+        if isinstance(eligible_rows, bool) or not isinstance(eligible_rows, int) or eligible_rows < 0:
+            raise ValueError("eligible_rows must be a nonnegative integer")
+        counts = audit[columns[1:]]
+        if counts.isna().any().any() or (counts < 0).any().any() or counts.mod(1).ne(0).any().any():
+            raise ValueError("Cleaning audit counts must be nonnegative integers without missing values")
+        if not audit.stage.is_unique or not audit.before_rows.sub(audit.removed_rows).eq(audit.after_rows).all():
+            raise ValueError("Cleaning audit contains repeated stages or inconsistent row removals")
+        if not np.array_equal(audit.before_rows.iloc[1:].to_numpy(), audit.after_rows.iloc[:-1].to_numpy()):
+            raise ValueError("Cleaning audit steps do not form a continuous row-count chain")
+        if int(audit.after_rows.iloc[-1]) != eligible_rows:
+            raise ValueError("Cleaning audit final count does not match eligible rows")
+        assert int(audit.before_rows.iloc[0] - audit.removed_rows.sum()) == eligible_rows, "Audit removals must conserve rows"
 
     @staticmethod
     def _accumulate_quality(state: dict, frame: pd.DataFrame) -> None:
@@ -530,10 +749,10 @@ def main() -> None:
     parser.add_argument("--min-route-flights", type=int, default=100)
     parser.add_argument("--reuse-existing", action="store_true")
     args = parser.parse_args()
-    processor = DataProcessor(args.database, args.output_dir, args.chunksize, args.min_route_flights)
     try:
+        processor = DataProcessor(args.database, args.output_dir, args.chunksize, args.min_route_flights)
         tables = processor.process(reuse_existing=args.reuse_existing)
-    except (OSError, ValueError) as error:
+    except (OSError, ValueError, sqlite3.Error, pd.errors.DatabaseError) as error:
         parser.exit(1, f"Processing failed: {error}\n")
     print(tables["cleaning_audit"].to_string(index=False))
     print(tables["class_balance"].to_string(index=False))

@@ -1,10 +1,12 @@
 """Create a constrained SQLite database from the documented flight and IEM CSVs."""
 
 import argparse
-from contextlib import closing
+from collections.abc import Iterator
+from contextlib import closing, contextmanager
 import json
 from pathlib import Path
 import sqlite3
+import stat
 import tempfile
 
 import pandas as pd
@@ -57,16 +59,67 @@ CREATE INDEX IF NOT EXISTS idx_flights_weather ON flights(origin_airport, schedu
 """
 
 
-def get_connection(database_path: Path = DEFAULT_DATABASE) -> sqlite3.Connection:
-    """Open a connection with foreign keys enabled; the caller must close it."""
-    connection = sqlite3.connect(database_path)
-    connection.execute("PRAGMA foreign_keys = ON")
-    return connection
+def validate_positive_integer(value: int, name: str) -> None:
+    """Reject noninteger user parameters, including bool, before performing any I/O."""
+    if isinstance(value, bool) or not isinstance(value, int) or value < 1:
+        raise ValueError(f"{name} must be a positive integer")
+
+
+def validate_file_path(path: Path, description: str) -> Path:
+    """Require a regular input file, preserving useful filesystem exception categories."""
+    try:
+        path = Path(path)
+    except TypeError as error:
+        raise ValueError(f"{description} path must be a string or pathlib.Path") from error
+    try:
+        mode = path.stat().st_mode
+    except FileNotFoundError as error:
+        raise FileNotFoundError(f"Missing {description} file: {path}") from error
+    except PermissionError as error:
+        raise PermissionError(f"Cannot access {description} file {path}: {error}") from error
+    if not stat.S_ISREG(mode):
+        raise ValueError(f"Expected a regular {description} file, not a directory or device: {path}")
+    return path
+
+
+def get_connection(database_path: Path = DEFAULT_DATABASE, *, read_only: bool = False
+                   ) -> sqlite3.Connection:
+    """Open SQLite with foreign keys; read-only access never creates a missing source."""
+    if not isinstance(read_only, bool):
+        raise ValueError("read_only must be a boolean")
+    try:
+        path = Path(database_path)
+    except TypeError as error:
+        raise ValueError("SQLite database path must be a string or pathlib.Path") from error
+    if read_only:
+        validate_file_path(path, "SQLite database")
+    elif path.exists() and path.is_dir():
+        raise ValueError(f"SQLite database path is a directory: {path}")
+    connection = None
+    try:
+        target = path.resolve().as_uri() + "?mode=ro" if read_only else path
+        connection = sqlite3.connect(target, uri=read_only)
+        connection.execute("PRAGMA foreign_keys = ON")
+        connection.execute("PRAGMA schema_version")  # Detect an invalid file header immediately.
+        if read_only:
+            connection.execute("PRAGMA query_only = ON")
+        assert connection.execute("PRAGMA foreign_keys").fetchone()[0] == 1, "Foreign keys must be enabled"
+        return connection
+    except (sqlite3.Error, PermissionError) as error:
+        if connection is not None:
+            connection.close()
+        raise type(error)(f"Cannot open SQLite database {path}: {error}") from error
 
 
 def create_tables(connection: sqlite3.Connection) -> None:
     """Create the four related tables and indexes without replacing constraints."""
-    connection.executescript(SCHEMA)
+    if connection.in_transaction:
+        raise ValueError("Create the SQLite schema before starting a data transaction")
+    try:
+        connection.executescript("BEGIN;\n" + SCHEMA + "\nCOMMIT;")
+    except sqlite3.Error as error:
+        connection.rollback()
+        raise type(error)(f"Cannot create SQLite schema: {error}") from error
 
 
 def create_database(database_path: Path = DEFAULT_DATABASE) -> Path:
@@ -81,17 +134,57 @@ def create_database(database_path: Path = DEFAULT_DATABASE) -> Path:
 def _read_csv(path: Path, required: list[str], chunksize: int | None = None
               ) -> pd.DataFrame | pd.io.parsers.TextFileReader:
     """Validate a CSV header before reading strings with explicit missing values."""
-    if not path.is_file():
-        raise FileNotFoundError(f"Missing input file: {path}")
+    path = validate_file_path(path, "CSV")
+    if chunksize is not None:
+        validate_positive_integer(chunksize, "chunksize")
     try:
         header = pd.read_csv(path, nrows=0, comment="#")
     except pd.errors.EmptyDataError as error:
         raise ValueError(f"Empty CSV file: {path}") from error
+    except UnicodeError as error:
+        raise ValueError(f"Cannot decode CSV header {path} as UTF-8: {error}") from error
+    except pd.errors.ParserError as error:
+        raise pd.errors.ParserError(f"Cannot parse CSV {path}: {error}") from error
+    except PermissionError as error:
+        raise PermissionError(f"Cannot read CSV {path}: {error}") from error
     missing = set(required) - set(header.columns)
     if missing:
         raise ValueError(f"{path.name}: missing required columns: {', '.join(sorted(missing))}")
-    return pd.read_csv(path, dtype=str, keep_default_na=False, na_values=["", "M"],
-                       comment="#", chunksize=chunksize)
+    try:
+        return pd.read_csv(path, dtype=str, keep_default_na=False, na_values=["", "M"],
+                           comment="#", chunksize=chunksize)
+    except pd.errors.ParserError as error:
+        raise pd.errors.ParserError(f"Cannot parse CSV {path}: {error}") from error
+    except UnicodeError as error:
+        raise ValueError(f"Cannot decode CSV {path} as UTF-8: {error}") from error
+    except PermissionError as error:
+        raise PermissionError(f"Cannot read CSV {path}: {error}") from error
+
+
+@contextmanager
+def _csv_reader(path: Path, columns: list[str], chunksize: int
+                ) -> Iterator[pd.io.parsers.TextFileReader]:
+    """Close a chunk reader even on failure and contextualize deferred parser errors."""
+    reader = _read_csv(path, columns, chunksize)
+    assert isinstance(reader, pd.io.parsers.TextFileReader), "Chunked CSV input must return a reader"
+    try:
+        with reader:
+            yield reader
+    except pd.errors.ParserError as error:
+        raise pd.errors.ParserError(f"Cannot parse CSV chunk in {path}: {error}") from error
+    except UnicodeError as error:
+        raise ValueError(f"Cannot decode CSV chunk in {path} as UTF-8: {error}") from error
+
+
+def _numeric_column(frame: pd.DataFrame, column: str, path: Path) -> pd.Series:
+    """Convert a CSV measurement with file/column context, allowing missing but not infinity."""
+    try:
+        result = pd.to_numeric(frame[column], errors="raise")
+    except (ValueError, TypeError) as error:
+        raise ValueError(f"{path}: invalid numeric data in column {column}: {error}") from error
+    if result.isin([float("inf"), float("-inf")]).any():
+        raise ValueError(f"{path}: column {column} contains infinite numeric values")
+    return result
 
 
 def _insert(connection: sqlite3.Connection, table: str, frame: pd.DataFrame) -> int:
@@ -101,8 +194,12 @@ def _insert(connection: sqlite3.Connection, table: str, frame: pd.DataFrame) -> 
     clean = frame.astype(object).where(pd.notna(frame), None)
     columns = ", ".join(clean.columns)
     placeholders = ", ".join("?" for _ in clean.columns)
-    connection.executemany(f"INSERT INTO {table} ({columns}) VALUES ({placeholders})",
-                           clean.itertuples(index=False, name=None))
+    assert clean.columns.is_unique, "Internal insertion columns must be unique"
+    try:
+        connection.executemany(f"INSERT INTO {table} ({columns}) VALUES ({placeholders})",
+                               clean.itertuples(index=False, name=None))
+    except sqlite3.Error as error:
+        raise type(error)(f"Cannot insert into {table}: {error}") from error
     return len(clean)
 
 
@@ -114,7 +211,7 @@ def load_airports(connection: sqlite3.Connection, path: Path) -> int:
     frame["code_system"] = "IATA"
     frame["timezone"] = frame.airport_code.map(STATION_TIMEZONES)
     for name in ["latitude", "longitude"]:
-        frame[name] = pd.to_numeric(frame[name], errors="raise")
+        frame[name] = _numeric_column(frame, name, path)
     with connection:
         return _insert(connection, "airports", frame)
 
@@ -133,11 +230,14 @@ def load_weather(connection: sqlite3.Connection, path: Path) -> int:
     frame = _read_csv(path, columns)[columns].copy()
     if not set(frame.station).issubset(STATION_TIMEZONES):
         raise ValueError("Weather contains stations without a documented timezone mapping")
-    frame["valid"] = pd.to_datetime(frame.valid, utc=True, errors="raise").dt.strftime(
-        "%Y-%m-%d %H:%M:%S"
-    )
+    try:
+        frame["valid"] = pd.to_datetime(frame.valid, utc=True, errors="raise", format="ISO8601").dt.strftime(
+            "%Y-%m-%d %H:%M:%S"
+        )
+    except (ValueError, TypeError) as error:
+        raise ValueError(f"{path}: invalid weather observation timestamp in column valid: {error}") from error
     for name in columns[2:]:
-        frame[name] = pd.to_numeric(frame[name], errors="raise")
+        frame[name] = _numeric_column(frame, name, path)
     # Exact repeated reports carry no extra information; conflicting reports fail the PK.
     frame = frame.drop_duplicates()
     frame.columns = ["airport_code", "observed_at_utc", "temperature_f", "wind_speed_knots",
@@ -148,26 +248,28 @@ def load_weather(connection: sqlite3.Connection, path: Path) -> int:
 
 def load_flights(connection: sqlite3.Connection, path: Path, chunksize: int = 100_000) -> int:
     """Stream flights; preserve BTS IDs explicitly when IATA metadata is unavailable."""
-    if chunksize <= 0:
-        raise ValueError("chunksize must be positive")
+    validate_positive_integer(chunksize, "chunksize")
     source_columns = ["YEAR", "MONTH", "DAY", "AIRLINE", "FLIGHT_NUMBER", "ORIGIN_AIRPORT",
                       "DESTINATION_AIRPORT", "SCHEDULED_DEPARTURE", "DEPARTURE_DELAY",
                       "ARRIVAL_DELAY", "CANCELLED", "DIVERTED", "DISTANCE"]
     count = 0
     known_codes = {row[0] for row in connection.execute("SELECT airport_code FROM airports")}
-    with connection:
-        for raw in _read_csv(path, source_columns, chunksize=chunksize):
+    with connection, _csv_reader(path, source_columns, chunksize) as chunks:
+        for raw in chunks:
             frame = raw[source_columns].copy()
             required_values = source_columns[:8] + ["CANCELLED", "DIVERTED"]
             if frame[required_values].isna().any().any():
                 raise ValueError("Flights contain missing identifiers, dates, times or status flags")
-            dates = pd.to_datetime(frame[["YEAR", "MONTH", "DAY"]].rename(
-                columns={"YEAR": "year", "MONTH": "month", "DAY": "day"}), errors="raise")
-            hhmm = pd.to_numeric(frame.SCHEDULED_DEPARTURE, errors="raise")
+            try:
+                dates = pd.to_datetime(frame[["YEAR", "MONTH", "DAY"]].rename(
+                    columns={"YEAR": "year", "MONTH": "month", "DAY": "day"}), errors="raise")
+            except (ValueError, TypeError) as error:
+                raise ValueError(f"{path}: invalid YEAR/MONTH/DAY: {error}") from error
+            hhmm = _numeric_column(frame, "SCHEDULED_DEPARTURE", path)
             if ((hhmm % 1 != 0) | (hhmm < 0) | (hhmm > 2400)
                     | ((hhmm % 100) >= 60) | ((hhmm // 100 == 24) & (hhmm % 100 != 0))).any():
                 raise ValueError("Invalid scheduled departure HHMM")
-            flight_numbers = pd.to_numeric(frame.FLIGHT_NUMBER, errors="raise")
+            flight_numbers = _numeric_column(frame, "FLIGHT_NUMBER", path)
             if ((flight_numbers % 1 != 0) | (flight_numbers <= 0)).any():
                 raise ValueError("Flight numbers must be positive integers")
             local_departures = dates + pd.to_timedelta(hhmm // 100, unit="h") + pd.to_timedelta(
@@ -194,7 +296,9 @@ def load_flights(connection: sqlite3.Connection, path: Path, chunksize: int = 10
             for target, source in [("departure_delay", "DEPARTURE_DELAY"),
                                    ("arrival_delay", "ARRIVAL_DELAY"), ("cancelled", "CANCELLED"),
                                    ("diverted", "DIVERTED"), ("distance", "DISTANCE")]:
-                output[target] = pd.to_numeric(frame[source], errors="raise").to_numpy()
+                output[target] = _numeric_column(frame, source, path).to_numpy()
+            assert output.flight_id.is_unique, "Generated flight IDs must be unique within a chunk"
+            assert output.scheduled_hour.between(0, 23).all(), "Normalized departure hours must be 0-23"
             unknown = (set(frame.ORIGIN_AIRPORT) | set(frame.DESTINATION_AIRPORT)) - known_codes
             if any(not code.isdigit() for code in unknown):
                 raise ValueError(f"Unknown non-BTS airport codes: {sorted(unknown)}")
@@ -217,10 +321,15 @@ def initialize_database(raw_dir: Path = PROJECT_ROOT / "data/raw",
     A repeat run rebuilds from source rather than appending, so input corrections and
     deletions are reflected without duplicate flights or weakened SQL constraints.
     """
-    raw_dir, database_path = Path(raw_dir), Path(database_path)
+    validate_positive_integer(chunksize, "chunksize")
+    try:
+        raw_dir, database_path = Path(raw_dir), Path(database_path)
+    except TypeError as error:
+        raise ValueError("raw_dir and database_path must be filesystem paths") from error
+    if database_path.exists():
+        validate_file_path(database_path, "SQLite database destination")
     for name in ["airports", "airlines", "flights", "weather"]:
-        if not (raw_dir / f"{name}.csv").is_file():
-            raise FileNotFoundError(f"Missing input file: {raw_dir / (name + '.csv')}")
+        validate_file_path(raw_dir / f"{name}.csv", "CSV")
     database_path.parent.mkdir(parents=True, exist_ok=True)
     with tempfile.NamedTemporaryFile(dir=database_path.parent, suffix=".tmp", delete=False) as handle:
         temporary = Path(handle.name)
