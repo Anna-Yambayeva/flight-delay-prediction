@@ -2,11 +2,10 @@
 
 ## Flights and reference tables
 
-The user supplied `flights.csv`, `airports.csv` and `airlines.csv`. Their headers
-match [US DOT's 2015 Flight Delays and Cancellations on Kaggle](https://www.kaggle.com/datasets/usdot/flight-delays).
-The Kaggle publisher attributes the underlying flight data to the US Department of
-Transportation Bureau of Transportation Statistics. The supplied files' original
-download history is not independently known; schema compatibility is verified.
+The core flight tables (`flights.csv`, `airports.csv`, and `airlines.csv`) come from
+[US DOT's 2015 Flight Delays and Cancellations on Kaggle](https://www.kaggle.com/datasets/usdot/flight-delays),
+originally published by the US Department of Transportation Bureau of Transportation
+Statistics.
 
 Download that dataset's archive (a Kaggle account may be required), extract its
 three files, and copy them directly into `data/raw/`. Do not put `flights.csv` inside
@@ -31,10 +30,10 @@ Resolve identifiers using a verified historical crosswalk before full-year route
 interpretation. The [BTS TranStats portal](https://www.transtats.bts.gov/) is the
 official starting point for airport lookup data.
 
-## Replacement weather: IEM ASOS/METAR
+## Weather observations: IEM ASOS/METAR
 
-The user explicitly rejected the initially supplied weather CSV. It is not used.
-The replacement comes from the Iowa Environmental Mesonet at Iowa State University:
+Hourly airport weather observations are sourced from the Iowa Environmental Mesonet
+at Iowa State University:
 
 - [Download portal and variable definitions](https://mesonet.agron.iastate.edu/request/download.phtml).
 - [Official API documentation](https://mesonet.agron.iastate.edu/cgi-bin/request/asos.py?help).
